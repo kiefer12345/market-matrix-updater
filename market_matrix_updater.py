@@ -26,6 +26,8 @@
   - DRY_RUN=1: 照常抓数和生成 data.json, 但不写 Notion(给 PR 试跑用)
   - MODE=intraday: 美股盘中定时运行, 价格为盘中价; 照常生成 data.json(标记 mode=intraday), 不写 Notion。
     默认 MODE=close: 每天收盘后的正式运行, 写 Notion
+  - GitHub 定时触发常延后几个小时: close 运行落在美股交易时段(美东 16:15 前)时,
+    丢掉 Yahoo 当天还没收盘的那根日线, 只用最近一个已完成交易日的收盘价, 避免把盘中价当收盘价写进 Notion
 """
 
 import json
@@ -262,7 +264,35 @@ def fetch_yahoo(tickers):
         except Exception as e:
             print(f"  {t} 重试失败: {e}")
         time.sleep(0.2)
-    return patch_recent(out, tickers)
+    return drop_unfinished_session(patch_recent(out, tickers))
+
+
+SESSION_CLOSE_ET = (16, 15)        # 美东时间此后当天日线视为已收盘(与盘中运行的时段判断一致)
+SESSION_EXEMPT = {"BTC-USD"}       # 24 小时交易, 不按美股收盘判断
+
+
+def drop_unfinished_session(out, now=None):
+    """
+    close 运行如果落在美股当天收盘前(GitHub 定时触发延后时常见), Yahoo 返回的当天日线是盘中价。
+    这时去掉日期为美东当天的那一根, 收盘价和各周期涨跌都按最近一个已完成交易日计算。
+    intraday 运行和收盘后的 close 运行不受影响。
+    """
+    if MODE != "close":
+        return out
+    now = now if now is not None else pd.Timestamp.now(tz="America/New_York")
+    if now.weekday() >= 5 or (now.hour, now.minute) >= SESSION_CLOSE_ET:
+        return out
+    today = pd.Timestamp(now.date())
+    print(f"  美东时间 {now:%Y-%m-%d %H:%M}, 当天尚未收盘: 收盘运行只用 {today:%Y-%m-%d} 之前的已完成交易日")
+    for t, s in out.items():
+        if t in SESSION_EXEMPT or s is None or s.empty:
+            continue
+        idx = s.index.tz_localize(None) if s.index.tz is not None else s.index
+        keep = idx.normalize() < today
+        if not keep.all():
+            out[t] = s[keep]
+            print(f"  {t}: 去掉未收盘的 {today:%Y-%m-%d} 盘中数据")
+    return out
 
 
 def _close_frame(df, tickers):
@@ -309,9 +339,13 @@ def check_no_regression(market_data, path="data.json"):
     只检查 Yahoo 资产(官方源本来就按各自节奏发布)。有倒退时返回说明列表。
     """
     try:
-        prev = json.load(open(path, encoding="utf-8")).get("assets", {})
+        prev_doc = json.load(open(path, encoding="utf-8"))
     except Exception:
         return []
+    if MODE == "close" and prev_doc.get("mode") == "intraday":
+        # 上一次是盘中运行, 它的日期可能是还没收盘的当天; 收盘运行只用已完成交易日, 日期早一天是正常的
+        return []
+    prev = prev_doc.get("assets", {})
     problems = []
     for k, a in market_data.items():
         p = prev.get(k) or {}
